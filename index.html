@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>JSON パスエクスプローラー</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<style>
+  .tree-node { user-select: none; }
+  .tree-key { cursor: pointer; transition: background 0.1s; border-radius:4px; padding:0 4px; }
+  .tree-key:hover { background: #334155; }
+  .tree-key.highlighted { background: #854d0e; color: #fef08a; }
+  .toggle-btn { cursor:pointer; display:inline-block; width:16px; text-align:center; color:#94a3b8; }
+  .collapsed > .tree-children { display:none; }
+  .copy-ok { color:#4ade80 !important; }
+  pre { font-family: 'Consolas','Monaco','Courier New',monospace; }
+  textarea { font-family: 'Consolas','Monaco','Courier New',monospace; resize: vertical; }
+  .tab-active { border-bottom: 2px solid #6366f1; color:#6366f1; }
+  .result-string { color:#86efac; }
+  .result-number { color:#fca5a5; }
+  .result-boolean { color:#fdba74; }
+  .result-null { color:#94a3b8; }
+  .result-obj { color:#c4b5fd; }
+</style>
+</head>
+<body class="bg-gray-950 text-gray-100 min-h-screen">
+<div class="max-w-6xl mx-auto px-4 py-8">
+  <h1 class="text-2xl font-bold mb-1 text-indigo-400">JSON パスエクスプローラー</h1>
+  <p class="text-gray-400 text-sm mb-6">JSON ツリー可視化 + JSONPath クエリ ($.foo / $.foo.bar / $.foo[0] / $..key) ライブ実行</p>
+
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+    <!-- Left: input -->
+    <div class="space-y-3">
+      <div class="flex items-center justify-between">
+        <label class="text-sm text-gray-300" for="json-input">JSON 入力</label>
+        <div class="flex gap-2">
+          <button onclick="formatJSON()" class="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs" aria-label="JSON を整形">整形</button>
+          <button onclick="minifyJSON()" class="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs" aria-label="JSON を圧縮">圧縮</button>
+          <button onclick="loadSample()" class="px-3 py-1 bg-indigo-700 hover:bg-indigo-600 rounded text-xs" aria-label="サンプルを読み込む">サンプル</button>
+        </div>
+      </div>
+      <textarea id="json-input" rows="12" placeholder='{"key": "value"}' oninput="onJSONInput()"
+        class="w-full bg-gray-900 border border-gray-700 rounded-lg p-3 text-sm text-green-300 focus:outline-none focus:border-indigo-500"
+        aria-label="JSON テキスト入力"></textarea>
+      <div id="parse-error" class="text-red-400 text-xs hidden"></div>
+
+      <!-- Path query -->
+      <div>
+        <label class="block text-sm text-gray-300 mb-1" for="path-input">JSONPath クエリ</label>
+        <input id="path-input" type="text" value="$" placeholder="$.store.book[0].title" oninput="onPathInput()"
+          class="w-full bg-gray-900 border border-gray-700 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-indigo-500"
+          aria-label="JSONPath クエリ入力">
+        <p class="text-gray-500 text-xs mt-1">対応: $.key / $.a.b / $.a[0] / $..key (再帰検索)</p>
+      </div>
+
+      <!-- History -->
+      <div id="history-section" class="hidden">
+        <label class="block text-xs text-gray-400 mb-1">クエリ履歴</label>
+        <div id="query-history" class="flex flex-wrap gap-1"></div>
+      </div>
+    </div>
+
+    <!-- Right: tree + results -->
+    <div class="space-y-3">
+      <!-- Tab -->
+      <div class="flex gap-0 border-b border-gray-700">
+        <button id="tab-tree" onclick="showTab('tree')" class="px-4 py-2 text-sm tab-active" aria-pressed="true">ツリー</button>
+        <button id="tab-result" onclick="showTab('result')" class="px-4 py-2 text-sm text-gray-400" aria-pressed="false">クエリ結果</button>
+      </div>
+
+      <!-- Tree -->
+      <div id="panel-tree" class="bg-gray-900 rounded-lg p-3 overflow-auto max-h-96 text-sm">
+        <div id="tree-root" class="text-gray-400 text-xs">JSON を入力してください</div>
+      </div>
+
+      <!-- Result -->
+      <div id="panel-result" class="hidden bg-gray-900 rounded-lg p-3 overflow-auto max-h-96">
+        <div id="result-count" class="text-xs text-gray-400 mb-2"></div>
+        <div id="result-list" class="space-y-1 text-sm"></div>
+      </div>
+
+      <!-- Copy full JSON -->
+      <div class="flex gap-2">
+        <button onclick="copyFullJSON()" class="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs" aria-label="整形 JSON をコピー">整形JSONをコピー</button>
+        <button onclick="copyResult()" class="px-3 py-1 bg-gray-700 hover:bg-gray-600 rounded text-xs" aria-label="クエリ結果をコピー">結果をコピー</button>
+        <span id="copy-msg" class="text-xs text-green-400 self-center hidden">コピーしました</span>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const STORAGE_KEY = 'app-factory-json-path-explorer-v1';
+let parsedJSON = null;
+let currentTab = 'tree';
+let queryHistory = [];
+let lastResults = [];
+let highlightedPaths = new Set();
+
+function loadStorage() {
+  try {
+    const d = JSON.parse(localStorage.getItem(STORAGE_KEY)||'{}');
+    if(d.history) queryHistory = d.history;
+    if(d.lastInput) document.getElementById('json-input').value = d.lastInput;
+    if(d.lastPath) document.getElementById('path-input').value = d.lastPath;
+  } catch(e){}
+}
+function saveStorage() {
+  const input = document.getElementById('json-input').value;
+  const path = document.getElementById('path-input').value;
+  localStorage.setItem(STORAGE_KEY, JSON.stringify({history:queryHistory, lastInput:input, lastPath:path}));
+}
+
+const SAMPLE = {
+  "store": {
+    "name": "JSON Book Store",
+    "book": [
+      {"title":"The Great Gatsby","author":"F. Scott Fitzgerald","price":9.99,"available":true},
+      {"title":"To Kill a Mockingbird","author":"Harper Lee","price":7.99,"available":false},
+      {"title":"1984","author":"George Orwell","price":12.99,"available":true}
+    ],
+    "location": {"city":"Tokyo","zip":"100-0001"}
+  },
+  "total": 3,
+  "tags": ["fiction","classic","bestseller"]
+};
+
+function loadSample() {
+  document.getElementById('json-input').value = JSON.stringify(SAMPLE, null, 2);
+  onJSONInput();
+}
+
+function showError(msg) {
+  const el = document.getElementById('parse-error');
+  el.textContent = msg; el.classList.remove('hidden');
+}
+function hideError() { document.getElementById('parse-error').classList.add('hidden'); }
+
+function onJSONInput() {
+  const raw = document.getElementById('json-input').value.trim();
+  if(!raw) { parsedJSON=null; renderTree(null); hideError(); return; }
+  try {
+    parsedJSON = JSON.parse(raw);
+    hideError();
+    renderTree(parsedJSON);
+    runPath();
+    saveStorage();
+  } catch(e) {
+    parsedJSON = null;
+    showError('構文エラー: '+e.message);
+    renderTree(null);
+  }
+}
+
+function formatJSON() {
+  const raw = document.getElementById('json-input').value.trim();
+  try { document.getElementById('json-input').value = JSON.stringify(JSON.parse(raw), null, 2); hideError(); onJSONInput(); } catch(e){}
+}
+function minifyJSON() {
+  const raw = document.getElementById('json-input').value.trim();
+  try { document.getElementById('json-input').value = JSON.stringify(JSON.parse(raw)); hideError(); onJSONInput(); } catch(e){}
+}
+
+/* ---- Tree renderer ---- */
+function renderTree(data) {
+  const root = document.getElementById('tree-root');
+  if(data===null||data===undefined) { root.innerHTML='<span class="text-gray-500">JSON を入力してください</span>'; return; }
+  root.innerHTML = '';
+  root.appendChild(buildNode(data, '$', 0));
+}
+
+function buildNode(data, path, depth) {
+  const frag = document.createDocumentFragment();
+  const type = Array.isArray(data)?'array': (data===null?'null':typeof data);
+
+  if(type==='object'||type==='array') {
+    const entries = type==='array' ? data.map((v,i)=>[i,v]) : Object.entries(data);
+    const wrapper = document.createElement('div');
+    wrapper.className = 'tree-node';
+
+    const header = document.createElement('div');
+    header.className = 'flex items-center';
+
+    const toggle = document.createElement('span');
+    toggle.className = 'toggle-btn';
+    toggle.textContent = depth<3?'▾':'▸';
+    toggle.setAttribute('role','button');
+    toggle.setAttribute('aria-label','展開・折り畳み');
+
+    const label = document.createElement('span');
+    label.className = 'tree-key text-indigo-300';
+    const shortPath = path.split('.').pop() || '$';
+    label.textContent = shortPath + (type==='array'?` [${entries.length}]`:`  {${entries.length}}`);
+    label.dataset.path = path;
+    label.title = path;
+    label.onclick = ()=> copyPath(path, label);
+    label.onkeydown = e=>{ if(e.key==='Enter'||e.key===' ') copyPath(path,label); };
+    label.setAttribute('tabindex','0');
+    label.setAttribute('aria-label', `パス ${path} をコピー`);
+
+    header.appendChild(toggle);
+    header.appendChild(label);
+    wrapper.appendChild(header);
+
+    const children = document.createElement('div');
+    children.className = 'tree-children pl-4 border-l border-gray-700 ml-2';
+    entries.forEach(([k,v])=>{
+      const childPath = type==='array' ? `${path}[${k}]` : `${path}.${k}`;
+      children.appendChild(buildNode(v, childPath, depth+1));
+    });
+    wrapper.appendChild(children);
+
+    if(depth>=3) wrapper.classList.add('collapsed');
+    toggle.onclick = ()=>{
+      wrapper.classList.toggle('collapsed');
+      toggle.textContent = wrapper.classList.contains('collapsed')?'▸':'▾';
+    };
+    frag.appendChild(wrapper);
+  } else {
+    const row = document.createElement('div');
+    row.className = 'tree-node flex items-center gap-1 py-0.5';
+    const toggle = document.createElement('span');
+    toggle.className = 'toggle-btn'; toggle.textContent=' ';
+    const key = document.createElement('span');
+    key.className = 'tree-key text-gray-300';
+    const keyLabel = path.split('.').pop()||'$';
+    key.textContent = keyLabel + ': ';
+    key.dataset.path = path;
+    key.title = path;
+    key.onclick = ()=> copyPath(path, key);
+    key.onkeydown = e=>{ if(e.key==='Enter'||e.key===' ') copyPath(path,key); };
+    key.setAttribute('tabindex','0');
+    key.setAttribute('aria-label', `パス ${path} をコピー`);
+
+    const val = document.createElement('span');
+    val.className = type==='string'?'text-yellow-300':type==='number'?'text-red-300':type==='boolean'?'text-orange-300':'text-gray-500';
+    val.textContent = type==='string'?`"${data}"`:String(data);
+
+    row.appendChild(toggle);
+    row.appendChild(key);
+    row.appendChild(val);
+    frag.appendChild(row);
+  }
+  return frag;
+}
+
+function copyPath(path, el) {
+  navigator.clipboard.writeText(path).catch(()=>{});
+  const orig = el.className;
+  el.classList.add('copy-ok');
+  setTimeout(()=>el.className=orig.replace(' copy-ok',''), 800);
+  document.getElementById('path-input').value = path;
+  onPathInput();
+}
+
+/* ---- JSONPath engine (subset) ---- */
+function jsonPath(data, expr) {
+  if(!expr.startsWith('$')) return [];
+  expr = expr.slice(1); // remove $
+  return querySegments(data, expr, '$');
+}
+
+function querySegments(node, expr, currentPath) {
+  if(expr==='') return [{value:node, path:currentPath}];
+
+  // recursive descent: $..key
+  if(expr.startsWith('..')) {
+    const rest = expr.slice(2);
+    // extract key name or bracket
+    const m = rest.match(/^([^.[]+)(.*)/);
+    if(!m) return [];
+    const key = m[1], tail = m[2];
+    const results = [];
+    function recurse(n, p) {
+      if(typeof n!=='object'||n===null) return;
+      if(Array.isArray(n)) {
+        n.forEach((v,i)=>recurse(v, `${p}[${i}]`));
+      } else {
+        Object.entries(n).forEach(([k,v])=>{
+          if(k===key) results.push(...querySegments(v, tail, `${p}.${k}`));
+          recurse(v, `${p}.${k}`);
+        });
+      }
+    }
+    recurse(node, currentPath);
+    return results;
+  }
+
+  // bracket index: [N]
+  const bracketIdx = expr.match(/^\[(\d+)\](.*)/);
+  if(bracketIdx) {
+    const idx = parseInt(bracketIdx[1]), rest = bracketIdx[2];
+    if(Array.isArray(node) && idx<node.length) return querySegments(node[idx], rest, `${currentPath}[${idx}]`);
+    return [];
+  }
+
+  // bracket key: ["key"] or ['key']
+  const bracketKey = expr.match(/^\[["']([^"']+)["']\](.*)/);
+  if(bracketKey) {
+    const key = bracketKey[1], rest = bracketKey[2];
+    if(typeof node==='object'&&node!==null&&key in node) return querySegments(node[key], rest, `${currentPath}.${key}`);
+    return [];
+  }
+
+  // dot key: .key
+  if(expr.startsWith('.')) {
+    const rest = expr.slice(1);
+    const m = rest.match(/^([^.[]+)(.*)/);
+    if(!m) return [];
+    const key = m[1], tail = m[2];
+    if(typeof node==='object'&&node!==null&&!Array.isArray(node)&&key in node) return querySegments(node[key], tail, `${currentPath}.${key}`);
+    return [];
+  }
+
+  return [];
+}
+
+function onPathInput() {
+  const path = document.getElementById('path-input').value.trim();
+  runPath();
+  if(path && path!=='$') pushHistory(path);
+  saveStorage();
+}
+
+function runPath() {
+  if(!parsedJSON) { setResults([]); return; }
+  const path = document.getElementById('path-input').value.trim();
+  try {
+    const results = jsonPath(parsedJSON, path);
+    setResults(results);
+    highlightedPaths = new Set(results.map(r=>r.path));
+    updateHighlights();
+  } catch(e) { setResults([]); }
+}
+
+function setResults(results) {
+  lastResults = results;
+  const cnt = document.getElementById('result-count');
+  const list = document.getElementById('result-list');
+  cnt.textContent = `${results.length} 件`;
+  list.innerHTML = '';
+  results.slice(0,100).forEach(r=>{
+    const row = document.createElement('div');
+    row.className = 'bg-gray-800 rounded p-2';
+    const pathEl = document.createElement('div');
+    pathEl.className = 'text-xs text-gray-400 mb-1 cursor-pointer hover:text-indigo-400';
+    pathEl.textContent = r.path;
+    pathEl.onclick = ()=>{ navigator.clipboard.writeText(r.path).catch(()=>{}); };
+    pathEl.setAttribute('title','クリックでパスをコピー');
+    const valEl = document.createElement('div');
+    const type = Array.isArray(r.value)?'array':(r.value===null?'null':typeof r.value);
+    valEl.className = type==='string'?'result-string':type==='number'?'result-number':type==='boolean'?'result-boolean':type==='null'?'result-null':'result-obj';
+    valEl.textContent = type==='object'||type==='array' ? JSON.stringify(r.value, null, 1) : String(r.value);
+    row.appendChild(pathEl);
+    row.appendChild(valEl);
+    list.appendChild(row);
+  });
+}
+
+function updateHighlights() {
+  document.querySelectorAll('.tree-key').forEach(el=>{
+    const p = el.dataset.path;
+    el.classList.toggle('highlighted', p && highlightedPaths.has(p));
+  });
+}
+
+function showTab(tab) {
+  currentTab = tab;
+  document.getElementById('panel-tree').classList.toggle('hidden', tab!=='tree');
+  document.getElementById('panel-result').classList.toggle('hidden', tab!=='result');
+  document.getElementById('tab-tree').classList.toggle('tab-active', tab==='tree');
+  document.getElementById('tab-tree').classList.toggle('text-gray-400', tab!=='tree');
+  document.getElementById('tab-result').classList.toggle('tab-active', tab==='result');
+  document.getElementById('tab-result').classList.toggle('text-gray-400', tab!=='result');
+}
+
+function copyFullJSON() {
+  if(!parsedJSON) return;
+  navigator.clipboard.writeText(JSON.stringify(parsedJSON, null, 2)).catch(()=>{});
+  showCopyMsg();
+}
+function copyResult() {
+  navigator.clipboard.writeText(JSON.stringify(lastResults.map(r=>r.value), null, 2)).catch(()=>{});
+  showCopyMsg();
+}
+function showCopyMsg() {
+  const m = document.getElementById('copy-msg');
+  m.classList.remove('hidden');
+  setTimeout(()=>m.classList.add('hidden'), 1500);
+}
+
+function pushHistory(path) {
+  queryHistory = queryHistory.filter(p=>p!==path);
+  queryHistory.unshift(path);
+  if(queryHistory.length>5) queryHistory = queryHistory.slice(0,5);
+  renderHistory();
+  saveStorage();
+}
+
+function renderHistory() {
+  const el = document.getElementById('query-history');
+  const section = document.getElementById('history-section');
+  el.innerHTML = '';
+  if(queryHistory.length===0) { section.classList.add('hidden'); return; }
+  section.classList.remove('hidden');
+  queryHistory.forEach(p=>{
+    const btn = document.createElement('button');
+    btn.className = 'px-2 py-1 bg-gray-800 hover:bg-gray-700 rounded text-xs text-indigo-300';
+    btn.textContent = p;
+    btn.onclick = ()=>{ document.getElementById('path-input').value=p; onPathInput(); };
+    btn.setAttribute('aria-label', `クエリ ${p} を再実行`);
+    el.appendChild(btn);
+  });
+}
+
+// init
+loadStorage();
+renderHistory();
+if(document.getElementById('json-input').value) onJSONInput();
+</script>
+</body>
+</html>
